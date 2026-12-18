@@ -1,32 +1,35 @@
 # name: fheta-MCUB-repo
 # github MCUB repo: https://github.com/hairpin01/repo-MCUB-fork
 # github fheta https://github.com/Fixyres/FModules/
-# Fheta Updates Channel: https://t.me/FHeta_Updates
-# Bot fheta: @FHeta_Robot
+# Fheta Updates Channel: https://t.me/NFHeta_Updates
+# Bot fheta: @FHeta_app
 # My channel: https://t.me/LinuxGram2
 # -------------------- Meta data ---------------------------
 # requires:
 # author: @Fixyres && @Hairpin00
-# version: 2.1.0
-# description: Fheta for MCUB! / Фxeтa в MCUB! @FHeta_Updates
+# version: 2.2.0
+# description: Fheta for MCUB! / Фxeтa в MCUB! @NFHeta_Updates
 # scop: kernel min v1.1.6
 # banner_url: https://raw.githubusercontent.com/hairpin01/repo-MCUB-fork/main/assets/banner/fheta-mcub-repo-banner.png
 # ----------------------- End ------------------------------
 import asyncio
-import aiohttp
+import contextlib
+import hashlib
 import html
 import re
-import ssl
+import sys
+from pathlib import Path
 from urllib.parse import unquote
 
-from telethon import Button
-from core_inline.api.inline import make_cb_button
+import aiohttp
 from core.lib.loader.module_config import (
-    ModuleConfig,
     Boolean,
     Choice,
     ConfigValue,
+    ModuleConfig,
 )
+from core_inline.api.inline import make_cb_button
+from telethon import Button
 
 
 def register(kernel):
@@ -110,6 +113,9 @@ def register(kernel):
             "hint": "Haзвaниe, кoмaндa, oпиcaниe, aвтop.",
             "retry": "Пoпpoбyйтe дpyгoй зaпpoc.",
             "install": "Уcтaнoвить",
+            "collection": "Кoллeкция",
+            "modules": "Мoдyли",
+            "installedall": "Уcтaнoвлeнo мoдyлeй: {done} из {total}.",
             "counter": "{idx}/{total}",
             "code": "Кoд",
             "success": "✔ Moдyль ycпeшнo ycтaнoвлeн!",
@@ -142,6 +148,9 @@ def register(kernel):
             "hint": "Name, command, description, author.",
             "retry": "Try another query.",
             "install": "Install",
+            "collection": "Collection",
+            "modules": "Modules",
+            "installedall": "Installed {done} of {total} modules.",
             "counter": "{idx}/{total}",
             "code": "Code",
             "success": "✔ Module installed successfully!",
@@ -164,10 +173,10 @@ def register(kernel):
             self.token = None
             self.uid = None
             self.sync_task = None
+            self.init_task = None
             self.config = None
-            self.ssl = ssl.create_default_context()
-            self.ssl.check_hostname = False
-            self.ssl.verify_mode = ssl.CERT_NONE
+            self.token_lock = asyncio.Lock()
+            self.session: aiohttp.ClientSession | None = None
 
         def _lang(self) -> str:
             return kernel.config.get("language", "ru")
@@ -234,76 +243,151 @@ def register(kernel):
                 self.token = await kernel.db_get("FHeta", "token")
                 if not self.token:
                     try:
-                        async with kernel.client.conversation("@FHeta_robot") as conv:
+                        async with kernel.client.conversation("@FHeta_app") as conv:
                             await conv.send_message("/token")
-                            resp = await conv.get_response(timeout=5)
-                            self.token = resp.text.strip()
-                            await kernel.db_set("FHeta", "token", self.token)
+                            resp = await conv.get_response(timeout=10)
+                            token = resp.raw_text.strip()
+                            if token.startswith("fh_"):
+                                self.token = token
+                                await kernel.db_set("FHeta", "token", self.token)
                     except Exception as e:
                         kernel.logger.error(f"FHeta: token fetch failed: {e}")
 
-            if self.token and (self.sync_task is None or self.sync_task.done()):
-                self.sync_task = asyncio.create_task(self._sync_loop())
+            if self.token:
+                if await self._api("GET", "me", retry=False) is None:
+                    await self._refresh_token()
+                if self.sync_task is None or self.sync_task.done():
+                    self.sync_task = asyncio.create_task(self._sync_loop())
+
+        async def on_unload(self) -> None:
+            if self.init_task and not self.init_task.done():
+                self.init_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.init_task
+            if self.sync_task:
+                self.sync_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.sync_task
+            if self.session and not self.session.closed:
+                await self.session.close()
+
+        async def _refresh_token(self) -> bool:
+            async with self.token_lock:
+                try:
+                    async with kernel.client.conversation("@FHeta_app") as conv:
+                        await conv.send_message("/token")
+                        response = await conv.get_response(timeout=10)
+                except Exception as exc:
+                    kernel.logger.error(f"FHeta token refresh failed: {exc}")
+                    return False
+                token = response.raw_text.strip()
+                if not token.startswith("fh_"):
+                    return False
+                self.token = token
+                await kernel.db_set("FHeta", "token", token)
+                return True
+
+        def _loaded_modules(self) -> list[dict]:
+            modules = []
+            for module_name, module in kernel.loaded_modules_view.items():
+                if module_name == kernel.module_name:
+                    continue
+                source_module = sys.modules.get(type(module).__module__)
+                source_path = getattr(module, "__file__", None) or getattr(
+                    source_module, "__file__", None
+                )
+                origin = str(getattr(module, "__origin__", None) or source_path or "")
+                name = getattr(module, "__name__", None)
+                with contextlib.suppress(Exception):
+                    name = str(module.strings["name"])
+                module_sha = None
+                if source_path:
+                    with contextlib.suppress(OSError):
+                        module_sha = hashlib.sha256(
+                            Path(source_path).read_bytes()
+                        ).hexdigest()
+                modules.append(
+                    {
+                        "name": name or module_name,
+                        "origin": origin[:2000],
+                        "sha256": module_sha,
+                    }
+                )
+            return sorted(modules, key=lambda item: item["name"].lower())
 
         async def _sync_loop(self):
-            tracked = True
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                while True:
-                    try:
-                        if self.token:
-                            if self.config.get("tracking", True) is not False:
-                                async with session.post(
-                                    "https://api.fixyres.com/dataset",
-                                    params={"user_id": self.uid, "lang": self._lang()},
-                                    headers={"Authorization": self.token},
-                                    ssl=self.ssl,
-                                ) as r:
-                                    tracked = True
-                                    await r.release()
-                            elif tracked:
-                                async with session.post(
-                                    "https://api.fixyres.com/rmd",
-                                    params={"user_id": self.uid},
-                                    headers={"Authorization": self.token},
-                                    ssl=self.ssl,
-                                ) as r:
-                                    tracked = False
-                                    await r.release()
-                    except:
-                        pass
-                    await asyncio.sleep(10)
+            synced_lang = None
+            synced_userbot = None
+            synced_modules = None
+            while True:
+                try:
+                    if self.token:
+                        lang = self._lang()
+                        if (
+                            lang != synced_lang
+                            and await self._api("PUT", "me/lang", json={"lang": lang})
+                            is not None
+                        ):
+                            synced_lang = lang
 
-        async def _get(self, endpoint: str, **params):
-            try:
-                async with aiohttp.ClientSession() as s:
-                    async with s.get(
-                        f"https://api.fixyres.com/{endpoint}",
-                        params=params,
-                        headers={"Authorization": self.token},
-                        ssl=self.ssl,
-                        timeout=aiohttp.ClientTimeout(total=180),
-                    ) as r:
-                        return await r.json() if r.status == 200 else {}
-            except Exception as e:
-                kernel.logger.error(f"FHeta API GET: {e}")
-                return {}
+                        userbot = {
+                            "prefix": kernel.custom_prefix,
+                            "bot": kernel.config.get("inline_bot_username"),
+                        }
+                        if (
+                            userbot != synced_userbot
+                            and await self._api("PUT", "me/userbot", json=userbot)
+                            is not None
+                        ):
+                            synced_userbot = userbot
 
-        async def _post(self, endpoint: str, payload=None, **params):
+                        modules = (
+                            self._loaded_modules()
+                            if self.config.get("tracking", True)
+                            else []
+                        )
+                        if (
+                            modules != synced_modules
+                            and await self._api(
+                                "PUT", "me/modules", json={"modules": modules}
+                            )
+                            is not None
+                        ):
+                            synced_modules = modules
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    kernel.logger.error(f"FHeta sync failed: {exc}")
+                await asyncio.sleep(10)
+
+        async def _api(self, method: str, endpoint: str, retry: bool = True, **kwargs):
+            headers = kwargs.pop("headers", {})
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
             try:
-                async with aiohttp.ClientSession() as s:
-                    async with s.post(
-                        f"https://api.fixyres.com/{endpoint}",
-                        json=payload,
-                        params=params,
-                        headers={"Authorization": self.token},
-                        ssl=self.ssl,
-                        timeout=aiohttp.ClientTimeout(total=180),
-                    ) as r:
-                        return await r.json() if r.status == 200 else {}
-            except Exception as e:
-                kernel.logger.error(f"FHeta API POST: {e}")
-                return {}
+                if self.session is None or self.session.closed:
+                    self.session = aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=30)
+                    )
+                async with self.session.request(
+                    method,
+                    f"https://api.fixyres.com/v1/{endpoint.lstrip('/')}",
+                    headers=headers,
+                    **kwargs,
+                ) as response:
+                    if response.status == 401 and retry and await self._refresh_token():
+                        return await self._api(method, endpoint, retry=False, **kwargs)
+                    if response.status == 204:
+                        return {}
+                    if response.status >= 300:
+                        kernel.logger.warning(
+                            f"FHeta API {method} {endpoint}: HTTP {response.status}"
+                        )
+                        return None
+                    return await response.json()
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                kernel.logger.error(f"FHeta API {method} {endpoint}: {exc}")
+                return None
 
         def _url(self, install: str) -> str:
             s = unquote(str(install or "")).strip()
@@ -355,8 +439,43 @@ def register(kernel):
         def _fmt(self, mod: dict, query: str = "", idx: int = 1, total: int = 1) -> str:
             """Port of FHetaUI.format() - identical layout to official FHeta."""
             limit = 3700
-            name = _e(mod.get("name", ""))
-            author = _e(mod.get("author", "???"))
+            name = _e(mod.get("name") or "")
+            if mod.get("kind") == "collection":
+                owner = mod.get("owner") or {}
+                author = _e(
+                    f"@{owner['username']}"
+                    if owner.get("username")
+                    else owner.get("name") or "???"
+                )
+                text = (
+                    f"{self._emoji('modules_list')} "
+                    f"<b>{self._s('collection')}</b> "
+                    f"<code>{name}</code> "
+                    f"<b>{self._s('author')}</b> <code>{author}</code>"
+                )
+                description = self._localise(
+                    mod.get("descriptions") or mod.get("description")
+                )
+                if description:
+                    text += (
+                        f"\n\n{self._emoji('description')} "
+                        f"<b>{self._s('description')}:</b>\n"
+                        f"<blockquote expandable>{_e(str(description))}</blockquote>"
+                    )
+                lines = [
+                    f"<code>{_e(item.get('name') or '')}</code> "
+                    f"<b>{self._s('author')}</b> "
+                    f"<code>{_e(item.get('author') or '???')}</code>"
+                    for item in mod.get("modules", [])[:40]
+                ]
+                return (
+                    text
+                    + f"\n\n{self._emoji('module')} "
+                    + f"<b>{self._s('modules')}:</b>\n"
+                    + f"<blockquote expandable>{chr(10).join(lines)}</blockquote>"
+                )
+
+            author = _e(mod.get("author") or "???")
             version = mod.get("version", "?.?.?")
 
             text = (
@@ -390,18 +509,18 @@ def register(kernel):
             buttons = []
 
             if url:
-                buttons.append(
-                    [
-                        make_cb_button(
-                            kernel,
-                            self._s("install"),
-                            self._cb_install,
-                            args=[url, idx, mods, query],
-                            ttl=3600,
-                        ),
-                        Button.url(self._s("code"), url),
-                    ]
-                )
+                install_row = [
+                    make_cb_button(
+                        kernel,
+                        self._s("install"),
+                        self._cb_install,
+                        args=[url, idx, mods, query],
+                        ttl=3600,
+                    )
+                ]
+                if not (mods and mods[idx].get("kind") == "collection"):
+                    install_row.append(Button.url(self._s("code"), url))
+                buttons.append(install_row)
 
             like_row = [
                 make_cb_button(
@@ -470,7 +589,7 @@ def register(kernel):
                     [
                         make_cb_button(
                             kernel,
-                            f"{i + 1}. {_e(m.get('name', 'Unknown'))} by {_e(m.get('author', '???'))}",
+                            self._list_title(i, m),
                             self._cb_nav,
                             args=[i, mods, query],
                             ttl=3600,
@@ -516,49 +635,68 @@ def register(kernel):
             )
             return buttons
 
+        def _list_title(self, index: int, item: dict) -> str:
+            if item.get("kind") == "collection":
+                owner = item.get("owner") or {}
+                author = (
+                    f"@{owner['username']}"
+                    if owner.get("username")
+                    else owner.get("name") or "???"
+                )
+                return (
+                    f"{index + 1}. {self._s('collection')} "
+                    f"{_e(item.get('name') or '')} by {_e(author)}"
+                )
+            return (
+                f"{index + 1}. {_e(item.get('name') or 'Unknown')} "
+                f"by {_e(item.get('author') or '???')}"
+            )
+
         @staticmethod
         async def _answer(event, text: str = "", alert: bool = False):
             try:
                 await event.answer(text, alert=alert) if text else await event.answer()
-            except:
+            except Exception:
                 pass
 
         async def _cb_rate(self, event, install, action, idx, mods, query=""):
-            await self._answer(event)
+            if not mods or not 0 <= idx < len(mods):
+                return await self._answer(event)
 
-            result = await self._post(f"rate/{self.uid}/{install}/{action}")
-            stats_r = await self._post("get", payload=[install])
-            stats = stats_r.get(install, {"likes": 0, "dislikes": 0})
+            mod = mods[idx]
+            kind = "collections" if mod.get("kind") == "collection" else "modules"
+            path = f"{kind}/{mod['id']}"
+            rating_path = f"{path}/rating"
+            current = await self._api(
+                "GET", path if kind == "collections" else rating_path
+            )
+            if current is None:
+                return await self._answer(event, self._s("error"), alert=True)
 
-            if mods and 0 <= idx < len(mods):
-                mods[idx].update(stats)
+            if current.get("my_vote") == action:
+                stats = await self._api("DELETE", rating_path)
+                status = "deleted"
+            else:
+                stats = await self._api("PUT", rating_path, json={"vote": action})
+                status = "changed" if current.get("my_vote") else "added"
+            if stats is None:
+                return await self._answer(event, self._s("error"), alert=True)
 
+            mod.update(stats)
             try:
                 await event.edit(
-                    buttons=self._mk_btns(install, stats, idx, mods, query)
-                )
-            except:
-                pass
-
-            if result and result.get("status"):
-                st = result["status"]
-                toast = (
-                    self._s("added")
-                    if st == "added"
-                    else (
-                        self._s("changed")
-                        if st == "changed"
-                        else self._s("deleted") if st == "removed" else ""
+                    buttons=self._mk_btns(
+                        mod.get("install", ""), stats, idx, mods, query
                     )
                 )
-                if toast:
-                    await self._answer(event, toast, alert=True)
+            except Exception:
+                pass
+            await self._answer(event, self._s(status), alert=True)
 
         async def _cb_nav(self, event, idx, mods, query=""):
-            await self._answer(event)
-
             if not mods or not (0 <= idx < len(mods)):
-                return
+                return await self._answer(event)
+            await self._answer(event)
 
             mod = mods[idx]
             install = mod.get("install", "")
@@ -572,7 +710,7 @@ def register(kernel):
                     parse_mode="html",
                     buttons=self._mk_btns(install, stats, idx, mods, query),
                 )
-            except:
+            except Exception:
                 pass
 
         async def _cb_show(self, event, current_idx, mods, query=""):
@@ -587,7 +725,7 @@ def register(kernel):
                         mods, query, page=0, current=current_idx
                     ),
                 )
-            except:
+            except Exception:
                 pass
 
         async def _cb_page(self, event, page, mods, query, current):
@@ -600,37 +738,61 @@ def register(kernel):
                     parse_mode="html",
                     buttons=self._mk_list_btns(mods, query, page=page, current=current),
                 )
-            except:
+            except Exception:
                 pass
 
         async def _cb_install(self, event, url, idx, mods, query=""):
-            """Install via FHeta using kernel.install_from_url()."""
+            """Install a module or collection from the FHeta API."""
+            await self._answer(event, self._s("installing"))
             try:
-                await event.answer(self._s("installing"), alert=False)
-            except:
-                pass
-
-            try:
-                success, msg = await kernel.install_from_url(url)
-                toast = (
-                    self._s("success")
-                    if success
-                    else f"{self._s('error')}: {str(msg)[:80]}"
-                )
+                if (
+                    mods
+                    and 0 <= idx < len(mods)
+                    and mods[idx].get("kind") == "collection"
+                ):
+                    collection = await self._api(
+                        "GET", f"collections/{mods[idx]['id']}"
+                    )
+                    if not collection:
+                        return await self._answer(event, self._s("error"), alert=True)
+                    modules = collection.get("modules", [])
+                    installed = 0
+                    for module in modules:
+                        module_url = module.get("install_url") or (
+                            f"https://api.fixyres.com/v1/modules/{module['id']}/source"
+                        )
+                        success, _ = await kernel.install_from_url(module_url)
+                        if success:
+                            installed += 1
+                            await self._api(
+                                "POST",
+                                "me/installs",
+                                json={"module_id": module["id"], "done": True},
+                            )
+                    result = self._s("installedall", done=installed, total=len(modules))
+                else:
+                    success, msg = await kernel.install_from_url(url)
+                    if success and mods and 0 <= idx < len(mods):
+                        await self._api(
+                            "POST",
+                            "me/installs",
+                            json={"module_id": mods[idx]["id"], "done": True},
+                        )
+                    result = (
+                        self._s("success")
+                        if success
+                        else f"{self._s('error')}: {str(msg)[:80]}"
+                    )
             except Exception as exc:
-                toast = f"{self._s('error')}: {str(exc)[:80]}"
-
-            try:
-                await event.answer(toast, alert=True)
-            except:
-                pass
+                result = f"{self._s('error')}: {str(exc)[:80]}"
+            await self._answer(event, result, alert=True)
 
     fheta = FHeta()
 
     async def _init():
         await fheta.client_ready()
 
-    asyncio.create_task(_init())
+    fheta.init_task = asyncio.create_task(_init())
 
     @kernel.register.command("fheta")
     async def fheta_cmd(event):
@@ -682,7 +844,7 @@ def register(kernel):
             if success:
                 try:
                     await event.delete()
-                except:
+                except Exception:
                     pass
             else:
                 await event.edit(
@@ -729,16 +891,37 @@ def register(kernel):
             )
             return
 
-        mods = await fheta._get(
+        found = await fheta._api(
+            "GET",
             "search",
-            query=query,
-            inline="true",
-            token=fheta.token,
-            user_id=fheta.uid,
-            ood=str(fheta.config.get("only_official_developers") or False).lower(),
+            params={
+                "query": query,
+                "userbot": "heroku",
+                "official_only": str(
+                    fheta.config.get("only_official_developers", False)
+                ).lower(),
+            },
         )
+        mods = []
+        if isinstance(found, dict):
+            mods = [
+                item
+                | {
+                    "kind": "collection",
+                    "banner": item.get("avatar"),
+                    "install": f"https://api.fixyres.com/v1/collections/{item['id']}",
+                }
+                for item in found.get("collections", [])
+            ] + [
+                item
+                | {
+                    "install": item.get("install_url", ""),
+                    "kind": "module",
+                }
+                for item in found.get("results", [])
+            ]
 
-        if not mods or not isinstance(mods, list):
+        if not mods:
             await event.answer(
                 [
                     event.builder.article(
@@ -771,3 +954,7 @@ def register(kernel):
         await event.answer(results)
 
     kernel.register_inline_handler("fheta", fheta_inline)
+
+    @kernel.register.uninstall()
+    async def cleanup_fheta(kernel):
+        await fheta.on_unload()
