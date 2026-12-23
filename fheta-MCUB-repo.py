@@ -5,21 +5,25 @@
 # Bot fheta: @FHeta_app
 # My channel: https://t.me/LinuxGram2
 # -------------------- Meta data ---------------------------
-# requires:
 # author: @Fixyres && @Hairpin00
-# version: 2.2.0
-# description: Fheta for MCUB! / Фxeтa в MCUB! @NFHeta_Updates
+# version: 2.3.0
+# description: FHeta 9.5.2 for MCUB with signed module verification
+# requires: cryptography
 # scop: kernel min v1.1.6
 # banner_url: https://raw.githubusercontent.com/hairpin01/repo-MCUB-fork/main/assets/banner/fheta-mcub-repo-banner.png
 # ----------------------- End ------------------------------
 import asyncio
+import base64
+import binascii
 import contextlib
 import hashlib
 import html
+import json
 import re
 import sys
+import uuid
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import aiohttp
 from core.lib.loader.module_config import (
@@ -127,6 +131,7 @@ def register(kernel):
             "search_failed": "He yдaлocь выпoлнить пoиcк.",
             "cmd_error": "Oшибкa пpи выпoлнeнии кoмaнды.",
             "installing": "Уcтaнaвливaю...",
+            "unsigned": "✘ Подпись модуля не подтверждена; установка отменена.",
         },
         "en": {
             "lang": "en",
@@ -162,6 +167,9 @@ def register(kernel):
             "search_failed": "Search failed.",
             "cmd_error": "Error executing command.",
             "installing": "Installing...",
+            "unsigned": (
+                "✘ Module signature could not be verified; installation cancelled."
+            ),
         },
     }
 
@@ -172,6 +180,7 @@ def register(kernel):
         def __init__(self):
             self.token = None
             self.uid = None
+            self.userbot = None
             self.sync_task = None
             self.init_task = None
             self.config = None
@@ -204,6 +213,10 @@ def register(kernel):
         async def client_ready(self):
             me = await kernel.client.get_me()
             self.uid = me.id
+            self.userbot = await kernel.db_get("FHeta", "userbot")
+            if not self.userbot:
+                self.userbot = uuid.uuid4().hex
+                await kernel.db_set("FHeta", "userbot", self.userbot)
 
             default_cfg = {
                 "tracking": True,
@@ -362,6 +375,10 @@ def register(kernel):
 
         async def _api(self, method: str, endpoint: str, retry: bool = True, **kwargs):
             headers = kwargs.pop("headers", {})
+            raw = kwargs.pop("raw", False)
+            headers["X-FHeta"] = "9.5.2"
+            if self.userbot:
+                headers["X-Userbot"] = self.userbot
             if self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
             try:
@@ -376,7 +393,9 @@ def register(kernel):
                     **kwargs,
                 ) as response:
                     if response.status == 401 and retry and await self._refresh_token():
-                        return await self._api(method, endpoint, retry=False, **kwargs)
+                        return await self._api(
+                            method, endpoint, retry=False, raw=raw, **kwargs
+                        )
                     if response.status == 204:
                         return {}
                     if response.status >= 300:
@@ -384,10 +403,116 @@ def register(kernel):
                             f"FHeta API {method} {endpoint}: HTTP {response.status}"
                         )
                         return None
-                    return await response.json()
+                    return await response.text() if raw else await response.json()
             except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
                 kernel.logger.error(f"FHeta API {method} {endpoint}: {exc}")
                 return None
+
+        async def _signature_verified(self, module_id: str, sha: str) -> bool:
+            try:
+                from cryptography.exceptions import InvalidSignature
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                    Ed25519PublicKey,
+                )
+            except (ImportError, OSError) as exc:
+                kernel.logger.error(f"FHeta signature verification unavailable: {exc}")
+                return False
+
+            trusted_keys = {
+                "GzhspkHH72Sjf6xzteXyw8AsTdXVxitG5vm55_7KkZo",
+                "RVg3DTLh-9TSe1wq7ELhdZallFrnwFyc1EGyD7uJ75I",
+                "KkcMl6EeaddA4gBIosZ3AIUl80aqlJd7wZ5mIiDbNxI",
+                "TkbnI9wj9eBirZ3CBveqkYjwyfsl5lsCLwAR7C6J--g",
+                "H_E8wCCxuBTBrmffefaNwSeF_LpzJQxx8qyv2kxr93Q",
+                "Cn4nfSzQaQGGSJdzh8_j4rX1u4bTgexn6c7isvwCMHA",
+                "px2HE0Vh8RZa9EfOvJ7HTwRYyrfIwF15XXkJU6MtaKk",
+                "oERylJK5_5T4ztVvq15Hdu7PlkFTfVXu1lCm2hRYsmk",
+            }
+            response = await self._api(
+                "GET",
+                f"modules/{quote(str(module_id), safe='')}/signatures",
+                params={"revision": sha},
+            )
+            if not isinstance(response, dict) or not isinstance(
+                response.get("signatures"), list
+            ):
+                return False
+
+            accepted = set()
+            for item in response["signatures"]:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("key")
+                payload = item.get("payload")
+                signature = item.get("signature")
+                if (
+                    not isinstance(key, str)
+                    or key not in trusted_keys
+                    or key in accepted
+                    or not isinstance(payload, str)
+                    or not isinstance(signature, str)
+                ):
+                    continue
+                try:
+                    details = json.loads(payload)
+                    if not (
+                        isinstance(details, dict)
+                        and details.get("v") == 1
+                        and details.get("module") == module_id
+                        and details.get("sha256") == sha
+                        and details.get("verdict") == "accept"
+                    ):
+                        continue
+                    public_key = base64.urlsafe_b64decode(
+                        key + "=" * (-len(key) % 4)
+                    )
+                    signature_bytes = base64.urlsafe_b64decode(
+                        signature + "=" * (-len(signature) % 4)
+                    )
+                    Ed25519PublicKey.from_public_bytes(public_key).verify(
+                        signature_bytes, b"FHeta-sign-v1\n" + payload.encode()
+                    )
+                except (
+                    InvalidSignature,
+                    ValueError,
+                    TypeError,
+                    binascii.Error,
+                    json.JSONDecodeError,
+                ):
+                    continue
+                accepted.add(key)
+                if len(accepted) >= 5:
+                    return True
+            return False
+
+        async def _install_signed_module(
+            self, module_id: str, revision: str | None = None, name: str | None = None
+        ) -> tuple[bool, str]:
+            if not module_id:
+                return False, "Module ID is missing"
+            module_id = str(module_id)
+            endpoint = f"modules/{quote(module_id, safe='')}/source"
+            params = {"revision": revision} if revision else {}
+            source = await self._api("GET", endpoint, raw=True, params=params)
+            if not isinstance(source, str):
+                return False, "Module source unavailable"
+
+            sha = hashlib.sha256(source.encode()).hexdigest()
+            if revision and sha != revision:
+                return False, self._s("unsigned")
+            if not await self._signature_verified(module_id, sha):
+                return False, self._s("unsigned")
+
+            # Pin the loader's second download to the exact revision we verified.
+            pinned_url = (
+                f"https://api.fixyres.com/v1/{endpoint}?revision={quote(sha, safe='')}"
+            )
+            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", str(name or module_id))[:100]
+            if not safe_name or safe_name.startswith("_"):
+                safe_name = f"fheta_{module_id[:48]}"
+            return await kernel.install_from_url(
+                pinned_url, module_name=safe_name
+            )
 
         def _url(self, install: str) -> str:
             s = unquote(str(install or "")).strip()
@@ -758,25 +883,32 @@ def register(kernel):
                     modules = collection.get("modules", [])
                     installed = 0
                     for module in modules:
-                        module_url = module.get("install_url") or (
-                            f"https://api.fixyres.com/v1/modules/{module['id']}/source"
+                        module_id = module.get("id")
+                        if not module_id:
+                            continue
+                        success, _ = await self._install_signed_module(
+                            module_id,
+                            module.get("revision"),
+                            module.get("name"),
                         )
-                        success, _ = await kernel.install_from_url(module_url)
                         if success:
                             installed += 1
                             await self._api(
                                 "POST",
                                 "me/installs",
-                                json={"module_id": module["id"], "done": True},
+                                json={"module_id": module_id, "done": True},
                             )
                     result = self._s("installedall", done=installed, total=len(modules))
                 else:
-                    success, msg = await kernel.install_from_url(url)
-                    if success and mods and 0 <= idx < len(mods):
+                    mod = mods[idx] if mods and 0 <= idx < len(mods) else {}
+                    success, msg = await self._install_signed_module(
+                        mod.get("id"), mod.get("revision"), mod.get("name")
+                    )
+                    if success and mod.get("id"):
                         await self._api(
                             "POST",
                             "me/installs",
-                            json={"module_id": mods[idx]["id"], "done": True},
+                            json={"module_id": mod["id"], "done": True},
                         )
                     result = (
                         self._s("success")
