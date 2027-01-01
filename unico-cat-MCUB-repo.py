@@ -6,25 +6,40 @@
 # requires:
 # author: @Hairpin00
 # version: 1.4.0
-# description: Oтпpaвляeт unico c кaнaлa unico_1213213213 / sending unico with channel unico_1213213213
+# description: sending unico with channel unico_1213213213
 # banner_url: https://raw.githubusercontent.com/hairpin01/repo-MCUB-fork/main/assets/banner/unico-cat-mcub-repo-banner.png
 # ----------------------- End ------------------------------
 
 import random
 import asyncio
+
 from telethon.tl.types import (
     InputMessagesFilterPhotoVideo,
     InputMessagesFilterGif,
     InputMessagesFilterVideo,
 )
 
+import utils
+from core.lib.types import (
+    Event, Message
+)
+import core.lib.loader.module_base as loader
+
+
 UNICO_CHANNEL_ID = "unico_1213213213"  # -1003716240073
 
 
-def register(kernel):
-    language = kernel.config.get("language", "en")
-
-    strings = {
+class UnicoMod(loader.ModuleBase):
+    name = "UnicoCat"
+    description = {
+        "ru": "Oтпpaвляeт unico c кaнaлa unico_1213213213",
+        "en": "sending unico with channel unico_1213213213",
+        "uk": "Надсилає unico кота з каналу unico_1213213213."
+    }
+    verison = "1.5.0"
+    author = "@Hairpin00 && idea: @uzhasn1y"
+    
+    strings: dict | utils.Strings = {
         "ru": {
             "searching": "🔍 Ищy Unico...",
             "no_media": "❌ He нaйдeнo мeдиa в кaнaлe. Пoпpoбyйтe пoзжe.",
@@ -55,9 +70,8 @@ def register(kernel):
         },
     }
 
-    lang_strings = strings.get(language, strings["en"])
 
-    async def send_media_as_copy(event, source_message):
+    async def send_media_as_copy(self, event: Event, source_message: Message):
         try:
             media = source_message.media
 
@@ -80,7 +94,7 @@ def register(kernel):
                 file = source_message.document
 
             if file:
-                result = await kernel.client.send_file(
+                result = await self.kernel.client.send_file(
                     event.chat_id,
                     file,
                     caption=caption,
@@ -94,14 +108,14 @@ def register(kernel):
             return False
 
         except Exception as e:
-            await kernel.log_error(lang_strings["media_error"].format(e))
+            await self.log.error(self.strings["media_error"].format(e))
             return False
 
-    async def get_media_messages(filter_type=None, limit=100):
+    async def get_media_messages(self, filter_type=None, limit=200):
         try:
             messages = []
 
-            async for message in kernel.client.iter_messages(
+            async for message in self.kernel.client.iter_messages(
                 UNICO_CHANNEL_ID, limit=limit, filter=filter_type
             ):
                 if message.media:
@@ -110,23 +124,32 @@ def register(kernel):
             return messages
 
         except Exception as e:
-            await kernel.log_error(lang_strings["fetch_error"].format(e))
+            await kernel.log_error(self.strings["fetch_error"].format(e))
             return []
 
-    @kernel.register.command("unico")
-    # oтпpaвить юнe / send unico
-    async def unico_handler(event):
+    @loader.command(
+        "unico",
+        doc={
+            "ru": "oтпpaвить unico кота",
+            "en": "send unico cat",
+            "uk": "надіслати unico кота"
+        },
+        alias=[
+            "юне"
+        ]
+    )
+    async def cmd_unico(self, event):
         try:
-            msg = await event.edit(lang_strings["searching"])
+            msg = await event.edit(self.strings["searching"])
             all_media = []
-            gifs = await get_media_messages(InputMessagesFilterGif, limit=50)
+            gifs = await self.get_media_messages(InputMessagesFilterGif)
             all_media.extend(gifs)
 
-            videos = await get_media_messages(InputMessagesFilterVideo, limit=50)
+            videos = await self.get_media_messages(InputMessagesFilterVideo)
             all_media.extend(videos)
 
-            photos_videos = await get_media_messages(
-                InputMessagesFilterPhotoVideo, limit=50
+            photos_videos = await self.get_media_messages(
+                InputMessagesFilterPhotoVideo
             )
             all_media.extend(photos_videos)
 
@@ -137,38 +160,39 @@ def register(kernel):
             media_list = list(unique_media.values())
 
             if not media_list:
-                await event.edit(lang_strings["no_media"])
+                await event.edit(self.strings["no_media"])
                 return
 
             random_media = random.choice(media_list)
             await msg.delete()
-            success = await send_media_as_copy(event, random_media)
+            success = await self.send_media_as_copy(event, random_media)
 
             if success:
-                media_type = lang_strings["media"]
+                media_type = self.strings["media"]
                 if hasattr(random_media, "video"):
-                    media_type = lang_strings["video"]
+                    media_type = self.strings["video"]
                 elif hasattr(random_media, "photo"):
-                    media_type = lang_strings["photo"]
+                    media_type = self.strings["photo"]
                 elif hasattr(random_media, "document"):
-                    media_type = lang_strings["document"]
+                    media_type = self.strings["document"]
             else:
-                await event.respond(lang_strings["send_error"])
+                await event.respond(self.strings["send_error"])
 
         except Exception as e:
-            error_msg = lang_strings["module_error"].format(str(e))
-            await kernel.handle_error(e, source="unico_handler", event=event)
+            error_msg = self.strings["module_error"].format(str(e))
+            await kernel.handle_error(e, message="failed unico command", event=event)
             await event.edit(error_msg)
 
-    @kernel.register.loop(interval=100)
-    async def update_unico_cache(kernel):
+    @loader.loop(interval=5000)
+    async def update_unico_cache(self):
+        """Updating media in cache"""
         try:
-            recent_media = await get_media_messages(limit=40)
+            recent_media = await self.get_media_messages()
 
             if recent_media:
-                kernel.logger.info(
-                    lang_strings["cache_updated"].format(len(recent_media))
+                self.log.info(
+                    self.strings["cache_updated"].format(len(recent_media))
                 )
 
         except Exception as e:
-            kernel.logger.error(lang_strings["cache_error"].format(e))
+            self.log.error(self.strings["cache_error"].format(e))
